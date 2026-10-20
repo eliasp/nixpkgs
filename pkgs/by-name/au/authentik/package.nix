@@ -25,7 +25,7 @@
 let
   nodejs = nodejs_24;
 
-  version = "2026.5.6";
+  version = "2026.8.4";
 
   cargoPackageFlags = [
     "--package"
@@ -376,7 +376,9 @@ let
 
       authentik-django = final.buildPythonPackage {
         pname = "authentik";
-        inherit version src meta;
+        # 2026.8.4 still ships the 2026.5.6 Python module
+        version = "2026.5.6";
+        inherit src meta;
         pyproject = true;
 
         postPatch = ''
