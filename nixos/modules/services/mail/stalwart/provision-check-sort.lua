@@ -1,5 +1,5 @@
 --[[--
-- open the `stalwart-cli apply` .ndjson input (arg #1) and stalwart json schema (path in arg #3)
+- read the `stalwart-cli apply` .ndjson plan (arg #1) and stalwart json schema (path in arg #3)
 - recursively walk through all entries in the `stalwart-cli apply` plan and
 	- note down definitions of and references to IDs, resolving them when possible, building a dependency graph
 	- report any type errors
@@ -23,7 +23,8 @@ local function nameof(ty)
 	elseif ty == false then return "(server set)"
 	elseif ty.kind == "nullable" then return nameof(ty.of) .. "?"
 	elseif ty.kind == "prim" then
-		local fmt, min, max = ty.data.format, ty.data.min, ty.data.max
+		local data = ty.data or {}
+		local fmt, min, max = data.format, data.min, data.max
 		if fmt or min or max then
 			local segments = { ty.ty, "<" }
 			if fmt then table.insert(segments, fmt) end
@@ -44,7 +45,8 @@ local function nameof(ty)
 	elseif ty.kind == "set" then return "set<" .. nameof(ty.of) .. ">"
 	elseif ty.kind == "map" then return "map<" .. nameof(ty.key) .. "," .. nameof(ty.val) .. ">"
 	elseif ty.kind == "obj" or ty.kind == "var" then return ty.name
-	elseif ty.kind == "enum" then return "enum<" .. ty.name .. ">" end
+	elseif ty.kind == "enum" then return "enum<" .. ty.name .. ">"
+	end
 end
 
 -- `type` specialized for json, since json.decode always sets metatables for tables so __jsontype is `array` or `object`
@@ -52,6 +54,13 @@ local function jty(val)
 	if val == json.null then return "null" end
 	local meta = getmetatable(val)
 	return meta and meta.__jsontype or type(val)
+end
+
+-- object types are referred to as `x:name` in some places of the schema and as `name` in
+-- others, normalize on the latter so both spellings map onto the same behavior/dependency
+local function dex(name)
+	if type(name) ~= "string" then return name end
+	if name:sub(1, 2) == "x:" then return name:sub(3) else return name end
 end
 
 local schema
@@ -62,45 +71,35 @@ do
 end
 
 -- take the schema and convert it into a more understandable form
-local dependencies = {}
 local behaviors = {}
 do
-	local seen = {}
-
 	local function nullable(of) return { kind = "nullable", of = of } end
 	local function prim(ty, data) return { kind = "prim", ty = ty, data = data } end
 	local function ref(of) return { kind = "ref", of = of } end
-	local function list(of, min) return { kind = "list", of = of, min } end
-	local function set(of, min) return { kind = "set", of = of, min } end
+	local function list(of, min) return { kind = "list", of = of, min = min } end
+	local function set(of, min) return { kind = "set", of = of, min = min } end
 	local function map(key, val) return { kind = "map", key = key, val = val } end
 	local function obj(name, fields) return { kind = "obj", name = name, fields = fields } end
 	local function var(name, variants) return { kind = "var", name = name, variants = variants } end
 	local function enum(name, variants) return { kind = "enum", name = name, variants = variants } end
 
-	-- remove the x: prefix
-	local function dex(name)
-		if name:sub(1, 2) == "x:" then return name:sub(3)
-		else return name end
-	end
-
 	local walk_schema
 
-	local function walk_ty(deps, ty)
+	local function walk_ty(ty)
+		if not ty then return nil end
 		local out
 		if ty.type == "boolean" or ty.type == "number" or ty.type == "string" then out = prim(ty.type, ty)
 		elseif ty.type == "utcDateTime" then out = prim("datetime")
 		elseif ty.type == "blobId" then out = prim("blob")
-		elseif ty.type == "objectId" then
-			out = ref(dex(ty.objectName))
-			table.insert(deps, out.of)
+		elseif ty.type == "objectId" then out = ref(dex(ty.objectName))
 		elseif ty.type == "object" then
-			walk_schema(deps, ty.objectName)
+			walk_schema(ty.objectName)
 			out = dex(ty.objectName)
 		elseif ty.type == "objectList" then
-			walk_schema(deps, ty.objectName)
+			walk_schema(ty.objectName)
 			out = list(dex(ty.objectName))
-		elseif ty.type == "map" then out = map(walk_ty(deps, ty.keyClass), walk_ty(deps, ty.valueClass))
-		elseif ty.type == "set" then out = set(walk_ty(deps, ty.class))
+		elseif ty.type == "map" then out = map(walk_ty(ty.keyClass), walk_ty(ty.valueClass))
+		elseif ty.type == "set" then out = set(walk_ty(ty.class))
 		elseif ty.type == "enum" then
 			local variants = {}
 			for _, info in ipairs(schema.enums[ty.enumName] or {}) do variants[info.name] = true end
@@ -110,42 +109,122 @@ do
 		return out
 	end
 
-	function walk_schema(deps, name)
-		if seen[name] then return behaviors[dex(name)] end
-		seen[name] = true
-
-		local res
+	-- the behavior is registered *before* its fields are walked, so recursive schemas
+	-- terminate and resolve to the very same (later completed) object
+	function walk_schema(name)
+		local key = dex(name)
+		if behaviors[key] then return behaviors[key] end
 
 		local sch = schema.schemas[name]
-		if sch.type == "single" then
-			local props = schema.fields[sch.schemaName].properties
-			local fields = {}
-			for key, prop in pairs(props) do
-				fields[key] = prop.update ~= "serverSet" and walk_ty(deps, prop.type) or false
-			end
-			res = obj(dex(name), fields)
-		elseif sch.type == "multiple" then
-			local variants = {}
-			for _, variant in ipairs(sch.variants) do
-				local data
-				if variant.schemaName then data = walk_schema(deps, variant.schemaName) end
-				if not data then data = obj(dex(variant.schemaName or variant.name), {}) end
-				data.fields["@type"] = prim("string", "discriminant")
-				variants[variant.name] = data
-			end
-			res = var(dex(name), variants)
-		end
+		if not sch then return nil end
 
-		behaviors[dex(name)] = res
-		return res
+		if sch.type == "single" then
+			local res = obj(key, {})
+			behaviors[key] = res
+			for fname, prop in pairs((schema.fields[sch.schemaName] or {}).properties or {}) do
+				if prop.update == "serverSet" then res.fields[fname] = false
+				else res.fields[fname] = walk_ty(prop.type) or false end
+			end
+			return res
+		elseif sch.type == "multiple" then
+			local res = var(key, {})
+			behaviors[key] = res
+			for _, variant in ipairs(sch.variants or {}) do
+				local data
+				if variant.schemaName then data = walk_schema(variant.schemaName) end
+				if not data then
+					data = obj(dex(variant.schemaName or variant.name), {})
+				elseif data.kind == "obj" then
+					-- copy the fields, so the discriminant does not leak into the shared
+					-- behavior of the variant's schema type
+					local fields = {}
+					for fname, fty in pairs(data.fields) do fields[fname] = fty end
+					data = obj(data.name, fields)
+				end
+				if data.kind == "obj" then data.fields["@type"] = prim("string", "discriminant") end
+				res.variants[variant.name] = data
+			end
+			return res
+		end
+	end
+end
+
+-- build the type dependency graph: for every top level object type, the set of object
+-- types that have to exist before an operation of that type can be applied
+--
+-- this can *not* be derived from the memoized `walk_schema` above: every schema is only
+-- walked once, and inline (`object`/`objectList`) as well as multi-variant (`multiple`)
+-- sub-schemas are walked as part of whichever type happens to be processed first.
+-- collecting dependencies into a per-call table therefore silently dropped edges
+-- depending on `pairs()` iteration order. e.g. `DnsServer -> Tenant` (via
+-- `memberTenantId`) vanished whenever the `Hetzner` variant schema had already been
+-- visited, which made the tenant reconcile after the objects referencing it.
+local dependencies = {}
+do
+	-- direct `Id<...>` references and inline sub-schemas, by schema name
+	local refs_memo, inline_memo = {}, {}
+
+	local function scan_ty(ty, refs, inline)
+		if not ty then return end
+		local t = ty.type
+		if t == "objectId" then refs[dex(ty.objectName)] = true
+		elseif t == "object" or t == "objectList" then inline[ty.objectName] = true
+		elseif t == "set" then scan_ty(ty.class, refs, inline)
+		elseif t == "map" then
+			scan_ty(ty.keyClass, refs, inline)
+			scan_ty(ty.valueClass, refs, inline)
+		end
 	end
 
-	for name, info in pairs(schema.objects) do
-		if info.type == "object" or info.type == "singleton" then
-			local deps = {}
-			walk_schema(deps, name)
-			dependencies[dex(name)] = deps
+	-- memoized before recursing, so recursive schemas terminate
+	local function scan_schema(name)
+		if refs_memo[name] then return refs_memo[name], inline_memo[name] end
+		local refs, inline = {}, {}
+		refs_memo[name], inline_memo[name] = refs, inline
+
+		local sch = schema.schemas[name]
+		if sch and sch.type == "single" then
+			for _, prop in pairs((schema.fields[sch.schemaName] or {}).properties or {}) do
+				if prop.update ~= "serverSet" then scan_ty(prop.type, refs, inline) end
+			end
+		elseif sch and sch.type == "multiple" then
+			for _, variant in ipairs(sch.variants or {}) do
+				if variant.schemaName then
+					local vrefs, vinline = scan_schema(variant.schemaName)
+					for r in pairs(vrefs) do refs[r] = true end
+					for i in pairs(vinline) do inline[i] = true end
+				end
+			end
 		end
+		return refs, inline
+	end
+
+	local names = {}
+	for name, info in pairs(schema.objects) do
+		if info.type == "object" or info.type == "singleton" then table.insert(names, name) end
+	end
+	table.sort(names) -- `pairs` order is undefined, the output should be reproducible
+
+	for _, name in ipairs(names) do
+		-- references of the type itself plus all references of sub-schemas embedded in it
+		local deps, visited = {}, { [name] = true }
+		local queue = { name }
+		while #queue > 0 do
+			local cur = table.remove(queue)
+			local refs, inline = scan_schema(cur)
+			for r in pairs(refs) do deps[dex(r)] = true end
+			for i in pairs(inline) do
+				if not visited[i] then
+					visited[i] = true
+					table.insert(queue, i)
+				end
+			end
+		end
+		deps[dex(name)] = nil -- a type is never its own prerequisite
+		local list = {}
+		for dep in pairs(deps) do table.insert(list, dep) end
+		table.sort(list)
+		dependencies[dex(name)] = list
 	end
 end
 
@@ -191,7 +270,7 @@ do
 	-- main recursive walker, doing typechecking and finding id dependencies
 	local function recursearch(ty, val, parent)
 		local beh = ty
-		while type(beh) == "string" do beh = behaviors[beh] end
+		while type(beh) == "string" do beh = behaviors[dex(beh)] end
 		if beh == nil then return
 		elseif beh == false then err(parent, "cannot modify server-set property")
 		elseif beh.kind == "nullable" then
@@ -252,8 +331,8 @@ do
 			if jty(val) ~= "object" then return err(parent, "expected object `%s` to be an object (got `%s`)", nameof(beh), jty(val)) end
 			for k, v in pairs(val) do
 				local vty = beh.fields[k]
-				if not vty then return err(parent, "`%s` has unknown key `%s`", nameof(ty), k) end
-				val[k] = recursearch(vty, v, parent .. "." .. k) or v
+				if not vty then err(parent, "`%s` has unknown key `%s`", nameof(beh), k)
+				else val[k] = recursearch(vty, v, parent .. "." .. k) or v end
 			end
 		elseif beh.kind == "var" then
 			if jty(val) ~= "object" then return err(parent, "expected multi-variant object `%s` to be an object (got `%s`)", nameof(beh), jty(val)) end
@@ -281,7 +360,7 @@ do
 		elseif jty(op["@type"]) ~= "string" then err("<line " .. ln .. ">", "expected `@type` field to be a string (got `%s`)", jty(op))
 		elseif jty(op.object) ~= "string" then err("<line " .. ln .. ">", "expected `object` field to be a string (got `%s`)", jty(op))
 		elseif jty(op.value) ~= "object" then err("<operation: " .. op["@type"] .. " " .. op.object .. ">", "expected `value` field to be an object (got `%s`)", jty(op.value))
-		elseif not behaviors[op.object] then err("<operation: " .. op["@type"] .. " " .. op.object .. ">", "unknown object type `%s`", op.object)
+		elseif not behaviors[dex(op.object)] then err("<operation: " .. op["@type"] .. " " .. op.object .. ">", "unknown object type `%s`", op.object)
 		else
 			if op["@type"] == "update" then recursearch(op.object, op.value, "<" .. op.object .. ">")
 			else
@@ -324,9 +403,10 @@ do
 
 				if op.scope ~= nil and op.scope ~= json.null then recursearch(op.object, op.scope, "<" .. op.object .. " scope>") end
 			end
+			local key = dex(op.object)
 			table.insert(entries, op)
-			if not instances[op.object] then instances[op.object] = {} end
-			table.insert(instances[op.object], op)
+			if not instances[key] then instances[key] = {} end
+			table.insert(instances[key], op)
 		end
 		::continue::
 	end
@@ -348,10 +428,8 @@ do
 		if seen[entry] then return end
 		seen[entry] = true
 
-		for _, dep in ipairs(dependencies[entry.object]) do
-			if instances[dep] then
-				for _, instance in ipairs(instances[dep]) do visit(instance) end
-			end
+		for _, dep in ipairs(dependencies[dex(entry.object)] or {}) do
+			for _, instance in ipairs(instances[dex(dep)] or {}) do visit(instance) end
 		end
 
 		table.insert(result, entry)
@@ -359,6 +437,7 @@ do
 
 	for _, entry in ipairs(entries) do visit(entry) end
 end
+
 if should_reload then
 	table.insert(result, {
 		["@type"] = "create",
