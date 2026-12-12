@@ -47,6 +47,7 @@ local function nameof(ty)
 	elseif ty.kind == "obj" or ty.kind == "var" then return ty.name
 	elseif ty.kind == "enum" then return "enum<" .. ty.name .. ">"
 	end
+	return "(unknown type)"
 end
 
 -- `type` specialized for json, since json.decode always sets metatables for tables so __jsontype is `array` or `object`
@@ -68,6 +69,12 @@ do
 	local fi = assert(io.open(schema_path), "failed to open schema file")
 	schema = json.decode((assert(fi:read("*a"), "failed to read schema file")))
 	assert(io.close(fi), "failed to close schema file")
+end
+
+-- `schema.schemas` is keyed by whatever spelling the referrer used, so try every spelling
+local function schema_of(name)
+	if type(name) ~= "string" then return nil end
+	return schema.schemas[name] or schema.schemas[dex(name)] or schema.schemas["x:" .. dex(name)]
 end
 
 -- take the schema and convert it into a more understandable form
@@ -113,14 +120,16 @@ do
 	-- terminate and resolve to the very same (later completed) object
 	function walk_schema(name)
 		local key = dex(name)
-		if behaviors[key] then return behaviors[key] end
+		local cached = behaviors[key]
+		if cached then return cached end
 
-		local sch = schema.schemas[name]
+		local sch = schema_of(name)
 		if not sch then return nil end
 
 		if sch.type == "single" then
 			local res = obj(key, {})
 			behaviors[key] = res
+			behaviors[name] = res
 			for fname, prop in pairs((schema.fields[sch.schemaName] or {}).properties or {}) do
 				if prop.update == "serverSet" then res.fields[fname] = false
 				else res.fields[fname] = walk_ty(prop.type) or false end
@@ -129,6 +138,7 @@ do
 		elseif sch.type == "multiple" then
 			local res = var(key, {})
 			behaviors[key] = res
+			behaviors[name] = res
 			for _, variant in ipairs(sch.variants or {}) do
 				local data
 				if variant.schemaName then data = walk_schema(variant.schemaName) end
@@ -146,6 +156,15 @@ do
 			end
 			return res
 		end
+
+		return nil
+	end
+
+	-- populate `behaviors` for every type a plan operation can name. this is *required*
+	-- regardless of the dependency graph below: `walk_schema` is the only producer of the
+	-- type information `recursearch` validates against.
+	for name, info in pairs(schema.objects or {}) do
+		if info.type == "object" or info.type == "singleton" then walk_schema(name) end
 	end
 end
 
@@ -178,11 +197,12 @@ do
 
 	-- memoized before recursing, so recursive schemas terminate
 	local function scan_schema(name)
-		if refs_memo[name] then return refs_memo[name], inline_memo[name] end
-		local refs, inline = {}, {}
+		local refs, inline = refs_memo[name], inline_memo[name]
+		if refs then return refs, inline end
+		refs, inline = {}, {}
 		refs_memo[name], inline_memo[name] = refs, inline
 
-		local sch = schema.schemas[name]
+		local sch = schema_of(name)
 		if sch and sch.type == "single" then
 			for _, prop in pairs((schema.fields[sch.schemaName] or {}).properties or {}) do
 				if prop.update ~= "serverSet" then scan_ty(prop.type, refs, inline) end
@@ -200,7 +220,7 @@ do
 	end
 
 	local names = {}
-	for name, info in pairs(schema.objects) do
+	for name, info in pairs(schema.objects or {}) do
 		if info.type == "object" or info.type == "singleton" then table.insert(names, name) end
 	end
 	table.sort(names) -- `pairs` order is undefined, the output should be reproducible
@@ -270,12 +290,12 @@ do
 	-- main recursive walker, doing typechecking and finding id dependencies
 	local function recursearch(ty, val, parent)
 		local beh = ty
-		while type(beh) == "string" do beh = behaviors[dex(beh)] end
+		while type(beh) == "string" do beh = behaviors[beh] or behaviors[dex(beh)] end
 		if beh == nil then return
 		elseif beh == false then err(parent, "cannot modify server-set property")
 		elseif beh.kind == "nullable" then
 			if val == json.null then return end
-			recursearch(beh.of, val, parent)
+			return recursearch(beh.of, val, parent)
 		elseif beh.kind == "prim" then
 			if beh.ty == "boolean" and type(val) ~= "boolean" then err(parent, "expected `%s` to be a boolean (got `%s`)", nameof(beh), jty(val))
 			elseif beh.ty == "number" then
@@ -290,8 +310,6 @@ do
 			if val:sub(1, 1) == "#" then val = val:sub(2)
 			else err(parent, "missing `#` prefix for `Id<%s>`: `%s`", beh.of, val) end
 
-			print("ref " .. val .. " at " .. parent)
-
 			if defined[val] then
 				local def = defined[val]
 				check_id_ty_match(parent, val, def, beh.of)
@@ -301,7 +319,7 @@ do
 				else awaiting_definition[val] = { new } end
 			end
 		elseif beh.kind == "list" then
-			if jty(val) ~= "array" then return err(parent, "expected `%s` to be an array of `%s` (got `%s`)", nameof(beh), beh.of, jty(val)) end
+			if jty(val) ~= "array" then return err(parent, "expected `%s` to be an array of `%s` (got `%s`)", nameof(beh), nameof(beh.of), jty(val)) end
 			if beh.min and #val < beh.min then err(parent, "expected at least `%d` items", beh.min) end
 			-- if we don't do this, empty tables are encoded as arrays, which aren't valid
 			local new = setmetatable({}, json_object_mt)
@@ -325,30 +343,27 @@ do
 			if jty(val) ~= "object" then return err(parent, "expected `%s` to be an object mapping `%s` to `%s` (got `%s`)", nameof(beh), nameof(beh.key), nameof(beh.val), jty(val)) end
 			for k, v in pairs(val) do
 				recursearch(beh.key, k, parent .. "[key `" .. k .. "`]")
-				recursearch(beh.val, v, parent .. "[value for key `" .. k .. "`]")
+				val[k] = recursearch(beh.val, v, parent .. "[value for key `" .. k .. "`]") or v
 			end
 		elseif beh.kind == "obj" then
 			if jty(val) ~= "object" then return err(parent, "expected object `%s` to be an object (got `%s`)", nameof(beh), jty(val)) end
 			for k, v in pairs(val) do
 				local vty = beh.fields[k]
-				if not vty then err(parent, "`%s` has unknown key `%s`", nameof(beh), k)
+				if vty == nil then err(parent, "`%s` has unknown key `%s`", nameof(beh), k)
 				else val[k] = recursearch(vty, v, parent .. "." .. k) or v end
 			end
 		elseif beh.kind == "var" then
 			if jty(val) ~= "object" then return err(parent, "expected multi-variant object `%s` to be an object (got `%s`)", nameof(beh), jty(val)) end
 			local discriminant = val["@type"]
-			if jty(discriminant) ~= "string" then return err(parent, "multi-variant object `%s` field `@type` must be a string (got `%s`)", nameof(beh), type(discriminant)) end
+			if jty(discriminant) ~= "string" then return err(parent, "multi-variant object `%s` field `@type` must be a string (got `%s`)", nameof(beh), jty(discriminant)) end
 			local vty = beh.variants[discriminant]
 			if not vty then return err(parent, "multi-variant type `%s` does not have variant `%s`", nameof(beh), discriminant) end
-			recursearch(vty, val, ("(%s as %s::%s)"):format(parent, beh.name, discriminant))
+			return recursearch(vty, val, ("(%s as %s::%s)"):format(parent, beh.name, discriminant))
 		elseif beh.kind == "enum" then
 			if jty(val) ~= "string" then return err(parent, "expected enum `%s` to be a string (got `%s`)", nameof(beh), type(val)) end
 			if not beh.variants[val] then return err(parent, "enum `%s` does not have variant `%s`", nameof(beh), val) end
-		else error("internal: unknown beh kind: " .. beh.kind) end
+		else error("internal: unknown beh kind: " .. tostring(beh.kind)) end
 	end
-
-	print(input)
-	print("--- input json above ---")
 
 	-- go through each ndjson entry and start walking
 	local ln = 0
@@ -357,10 +372,10 @@ do
 		local op = json.decode(line, 1, json.null)
 
 		if jty(op) ~= "object" then err("<line " .. ln .. ">", "expected line to be an object (got `%s`)", jty(op))
-		elseif jty(op["@type"]) ~= "string" then err("<line " .. ln .. ">", "expected `@type` field to be a string (got `%s`)", jty(op))
-		elseif jty(op.object) ~= "string" then err("<line " .. ln .. ">", "expected `object` field to be a string (got `%s`)", jty(op))
+		elseif jty(op["@type"]) ~= "string" then err("<line " .. ln .. ">", "expected `@type` field to be a string (got `%s`)", jty(op["@type"]))
+		elseif jty(op.object) ~= "string" then err("<line " .. ln .. ">", "expected `object` field to be a string (got `%s`)", jty(op.object))
 		elseif jty(op.value) ~= "object" then err("<operation: " .. op["@type"] .. " " .. op.object .. ">", "expected `value` field to be an object (got `%s`)", jty(op.value))
-		elseif not behaviors[dex(op.object)] then err("<operation: " .. op["@type"] .. " " .. op.object .. ">", "unknown object type `%s`", op.object)
+		elseif not (behaviors[op.object] or behaviors[dex(op.object)]) then err("<operation: " .. op["@type"] .. " " .. op.object .. ">", "unknown object type `%s`", op.object)
 		else
 			if op["@type"] == "update" then recursearch(op.object, op.value, "<" .. op.object .. ">")
 			else
@@ -384,7 +399,6 @@ do
 						end
 					end
 					if defined[id] then err(parent, "duplicate id `%s` (other definition at <%s #%s>)", id, defined[id].op.object, id) end
-					print("define " .. id)
 					local entry = {
 						op = op,
 
