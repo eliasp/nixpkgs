@@ -202,9 +202,11 @@ in
           ExecStart = pkgs.writeShellScript "stalwart-provision" ''
             while :; do
               for url in ${lib.join " " (map lib.escapeShellArg cfg.urls)}; do
-                if ${pkgs.curl}/bin/curl --fail $url/healthz/live &>/dev/null; then
+                if ${lib.getExe pkgs.curl} --fail $url/healthz/live &>/dev/null; then
                   echo "connection to $url succeeded, attempting to provision onto it"
-                  STALWART_URL=$url STALWART_PASSWORD=`systemd-creds cat ${stalwart.admin.username}` ${lib.getExe cfg.package} apply --file ${sorted}
+                  export STALWART_URL=$url
+                  export STALWART_PASSWORD=`systemd-creds cat ${stalwart.admin.username}`
+                  ${lib.getExe pkgs.systemd-credsubst} -i ${sorted} | ${lib.getExe cfg.package} apply --stdin
                   exit
                 fi
                 sleep 0.25
